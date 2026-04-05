@@ -9,7 +9,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use tokio::task::JoinSet;
 
-use crate::tunnel::scheme::{IpProto, IpScheme, TunnelScheme};
+use crate::tunnel::scheme::{IpProto, TunnelScheme};
 use crate::{
     common::{
         error::Error,
@@ -18,8 +18,8 @@ use crate::{
     },
     peers::peer_manager::PeerManager,
     tunnel::{
-        self, Tunnel, TunnelListener, ring::RingTunnelListener,
-        tcp::TcpTunnelListener, udp::UdpTunnelListener,
+        self, Tunnel, TunnelListener, ring::RingTunnelListener, tcp::TcpTunnelListener,
+        udp::UdpTunnelListener,
     },
     utils::BoxExt,
 };
@@ -45,7 +45,9 @@ pub fn create_listener_by_url(
                 WgTunnelListener::new(l.clone(), wg_config).boxed()
             }
             #[cfg(feature = "quic")]
-            IpProto::Quic => tunnel::quic::QuicTunnelListener::new(l.clone(), global_ctx.clone()).boxed(),
+            IpProto::Quic => {
+                tunnel::quic::QuicTunnelListener::new(l.clone(), global_ctx.clone()).boxed()
+            }
             #[cfg(feature = "websocket")]
             IpProto::Ws | IpProto::Wss => {
                 tunnel::websocket::WsTunnelListener::new(l.clone()).boxed()
