@@ -1,6 +1,14 @@
 use crate::common::log;
+use crate::common::scoped_task::ScopedTask;
 use indoc::formatdoc;
+use parking_lot::Mutex;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::mem::replace;
+use std::sync::Arc;
 use std::{fs::OpenOptions, str::FromStr};
+use tokio_util::sync::CancellationToken;
 
 pub type PeerRoutePair = crate::proto::api::instance::PeerRoutePair;
 
@@ -136,7 +144,7 @@ pub fn find_free_tcp_port(mut range: std::ops::Range<u16>) -> Option<u16> {
     range.find(|&port| check_tcp_available(port))
 }
 
-pub fn weak_upgrade<T>(weak: &std::sync::Weak<T>) -> anyhow::Result<std::sync::Arc<T>> {
+pub fn weak_upgrade<T>(weak: &std::sync::Weak<T>) -> anyhow::Result<Arc<T>> {
     weak.upgrade()
         .ok_or_else(|| anyhow::anyhow!("{} not available", std::any::type_name::<T>()))
 }
@@ -148,3 +156,77 @@ pub trait BoxExt: Sized {
 }
 
 impl<T> BoxExt for T {}
+
+pub trait DeterministicDigest: Serialize {
+    fn digest(&self) -> Vec<u8> {
+        let json = serde_json::to_vec(self).expect("failed to serialize the object to json");
+        let mut hasher = Sha256::new();
+        hasher.update(json);
+        hasher.finalize().to_vec()
+    }
+}
+
+impl<S: Serialize> DeterministicDigest for S {}
+
+#[derive(Debug, Default)]
+enum AsyncRuntimeState<T> {
+    #[default]
+    Idle,
+    Running {
+        task: ScopedTask<T>,
+        token: CancellationToken,
+    },
+    Stopping,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AsyncRuntime<T = ()> {
+    state: Arc<Mutex<AsyncRuntimeState<T>>>,
+}
+
+impl<T: Send + 'static> AsyncRuntime<T> {
+    pub fn token(&self) -> Option<CancellationToken> {
+        if let AsyncRuntimeState::Running { token, .. } = &*self.state.lock() {
+            Some(token.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn start<F, Fut>(&self, token: Option<CancellationToken>, factory: F)
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let mut runtime = self.state.lock();
+        if !matches!(*runtime, AsyncRuntimeState::Idle) {
+            tracing::warn!("task is already running/stopping, cannot start a new one");
+            return;
+        }
+
+        let token = token.unwrap_or_default();
+        *runtime = AsyncRuntimeState::Running {
+            task: tokio::spawn(factory(token.clone())).into(),
+            token,
+        };
+    }
+
+    pub async fn stop(&self) -> Option<anyhow::Result<T>> {
+        let (task, token) = {
+            let mut state = self.state.lock();
+            match replace(&mut *state, AsyncRuntimeState::Stopping) {
+                AsyncRuntimeState::Running { task, token } => (task, token),
+                other => {
+                    *state = other;
+                    tracing::warn!("task is not running, cannot stop it");
+                    return None;
+                }
+            }
+        };
+
+        token.cancel();
+        let res = task.await;
+        *self.state.lock() = AsyncRuntimeState::Idle;
+        Some(res.map_err(Into::into))
+    }
+}
