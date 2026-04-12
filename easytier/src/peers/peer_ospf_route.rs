@@ -13,7 +13,6 @@ use arc_swap::ArcSwap;
 use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
-use ordered_hash_map::OrderedHashMap;
 use parking_lot::{RwLock, lock_api::RwLockUpgradableReadGuard};
 use petgraph::{
     Directed,
@@ -70,6 +69,7 @@ use super::{
 };
 
 use atomic_shim::AtomicU64;
+use indexmap::IndexMap;
 
 static SERVICE_ID: u32 = 7;
 static UPDATE_PEER_INFO_PERIOD: Duration = Duration::from_secs(3600);
@@ -390,10 +390,10 @@ struct InterfacePeerSnapshot {
 
 // constructed with all infos synced from all peers.
 struct SyncedRouteInfo {
-    peer_infos: RwLock<OrderedHashMap<PeerId, RoutePeerInfo>>,
+    peer_infos: RwLock<IndexMap<PeerId, RoutePeerInfo>>,
     // prost doesn't support unknown fields, so we use DynamicMessage to store raw infos and propagate them to other peers.
     raw_peer_infos: DashMap<PeerId, DynamicMessage>,
-    conn_map: RwLock<OrderedHashMap<PeerId, RouteConnInfo>>,
+    conn_map: RwLock<IndexMap<PeerId, RouteConnInfo>>,
     foreign_network: DashMap<ForeignNetworkRouteInfoKey, ForeignNetworkRouteInfoEntry>,
     group_trust_map: DashMap<PeerId, HashMap<String, Vec<u8>>>,
     group_trust_map_cache: DashMap<PeerId, Arc<Vec<String>>>, // cache for group trust map, should sync with group_trust_map
@@ -440,9 +440,9 @@ impl SyncedRouteInfo {
 
     fn remove_peer(&self, peer_id: PeerId) {
         tracing::warn!(?peer_id, "remove_peer from synced_route_info");
-        self.peer_infos.write().remove(&peer_id);
+        self.peer_infos.write().shift_remove(&peer_id);
         self.raw_peer_infos.remove(&peer_id);
-        self.conn_map.write().remove(&peer_id);
+        self.conn_map.write().shift_remove(&peer_id);
         self.foreign_network.retain(|k, _| k.peer_id != peer_id);
         self.group_trust_map.remove(&peer_id);
         self.group_trust_map_cache.remove(&peer_id);
@@ -1042,14 +1042,14 @@ impl SyncedRouteInfo {
             let mut peer_infos_write = self.peer_infos.write();
             for peer_id in &untrusted_peers {
                 tracing::warn!(?peer_id, "removing untrusted peer from route info");
-                peer_infos_write.remove(peer_id);
+                peer_infos_write.shift_remove(peer_id);
                 self.raw_peer_infos.remove(peer_id);
             }
             drop(peer_infos_write);
             // Also remove from conn_map
             let mut conn_map = self.conn_map.write();
             for peer_id in &untrusted_peers {
-                conn_map.remove(peer_id);
+                conn_map.shift_remove(peer_id);
             }
             self.version.inc();
         }
@@ -1894,9 +1894,9 @@ impl PeerRouteServiceImpl {
             foreign_network_my_peer_id_map: DashMap::new(),
 
             synced_route_info: SyncedRouteInfo {
-                peer_infos: RwLock::new(OrderedHashMap::new()),
+                peer_infos: RwLock::new(IndexMap::new()),
                 raw_peer_infos: DashMap::new(),
-                conn_map: RwLock::new(OrderedHashMap::new()),
+                conn_map: RwLock::new(IndexMap::new()),
                 foreign_network: DashMap::new(),
                 group_trust_map: DashMap::new(),
                 group_trust_map_cache: DashMap::new(),
